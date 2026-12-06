@@ -3,14 +3,16 @@ import time
 from enum import Enum
 from typing import Dict, List, Optional, Union
 from uuid import uuid4
+
 from pydantic import Field
 
 from app.agent.base import BaseAgent
-from app.flow.base import BaseFlow
-from app.flow.plan_display import PlanDisplay
-from app.llm_enhanced import EnhancedLLM
-from app.llm import LLM
 from app.config import config
+from app.flow.base import BaseFlow
+from app.flow.loop_detector import LoopDetected, global_loop_detector
+from app.flow.plan_display import PlanDisplay
+from app.llm import LLM
+from app.llm_enhanced import EnhancedLLM
 from app.logger import logger
 from app.schema import AgentState, Message, ToolChoice
 from app.tool import PlanningTool
@@ -140,6 +142,25 @@ class PlanningFlow(BaseFlow):
                 step_result = await self._execute_step(executor, step_info)
                 result += step_result + "\n"
 
+                # Loop detection - check for recursive validation loops
+                try:
+                    step_data = {
+                        "step_index": self.current_step_index,
+                        "step_text": step_info.get("text", ""),
+                        "step_type": step_type,
+                        "result": step_result,
+                    }
+                    global_loop_detector.check_step(
+                        f"step_{self.current_step_index}", step_data
+                    )
+                    global_loop_detector.record_step_completion(
+                        f"step_{self.current_step_index}"
+                    )
+                except LoopDetected as e:
+                    logger.error(f"🚨 Loop detected in planning flow: {e}")
+                    result += f"\n🚨 Planning loop detected: {e}\n"
+                    result += "Manual intervention required to break the recursive validation loop.\n"
+                    break
                 # Log plan progress after step completion
                 if self.active_plan_id in self.planning_tool.plans:
                     plan_data = self.planning_tool.plans[self.active_plan_id]
@@ -199,7 +220,6 @@ class PlanningFlow(BaseFlow):
             f"Create a reasonable plan with clear steps to accomplish the task: {request}"
         )
 
-
         # Call LLM with PlanningTool
         response = await self.llm.ask_tool_original(
             messages=[user_message],
@@ -237,7 +257,9 @@ class PlanningFlow(BaseFlow):
                     except TypeError as e:
                         logger.error(f"🚨 TypeError calling planning_tool.execute: {e}")
                         logger.error(f"🚨 Arguments that caused error: {args}")
-                        logger.warning("🛠️ Check if PlanningTool expects different parameter names or structure.")
+                        logger.warning(
+                            "🛠️ Check if PlanningTool expects different parameter names or structure."
+                        )
                         # Try to create a default plan instead
                         await self._create_default_plan(request)
                         return
@@ -254,7 +276,9 @@ class PlanningFlow(BaseFlow):
             # Ensure we have a valid plan ID
             if not self.active_plan_id:
                 self.active_plan_id = str(uuid4())
-                logger.warning(f"⚠️ No active_plan_id found. Generated new one: {self.active_plan_id}")
+                logger.warning(
+                    f"⚠️ No active_plan_id found. Generated new one: {self.active_plan_id}"
+                )
 
             # Define the plan metadata
             title = f"Plan for: {request[:50]}{'...' if len(request) > 50 else ''}"
@@ -270,7 +294,9 @@ class PlanningFlow(BaseFlow):
 
         except TypeError as e:
             logger.error(f"🚨 TypeError calling planning_tool.execute: {e}")
-            logger.warning("🛠️ Check if PlanningTool expects different parameter names or structure.")
+            logger.warning(
+                "🛠️ Check if PlanningTool expects different parameter names or structure."
+            )
             raise
 
         except Exception as e:
@@ -288,7 +314,9 @@ class PlanningFlow(BaseFlow):
             # Ensure we have a valid plan ID
             if not self.active_plan_id:
                 self.active_plan_id = str(uuid4())
-                logger.warning(f"⚠️ No active_plan_id found. Generated new one: {self.active_plan_id}")
+                logger.warning(
+                    f"⚠️ No active_plan_id found. Generated new one: {self.active_plan_id}"
+                )
 
             # Define the plan metadata
             title = f"Plan for: {request[:50]}{'...' if len(request) > 50 else ''}"
@@ -409,6 +437,9 @@ class PlanningFlow(BaseFlow):
         logger.info(f"🤖 Using agent: [{executor_name}] {executor_desc}")
         logger.info(f"🏷️ Step type: {step_type}")
 
+        # Get information about previously completed steps to avoid repetition
+        previous_tools_used = await self._get_previous_tools_used()
+
         # Create a prompt for the agent to execute the current step
         step_prompt = f"""
         CURRENT PLAN STATUS:
@@ -417,12 +448,28 @@ class PlanningFlow(BaseFlow):
         YOUR CURRENT TASK:
         You are now working on step {self.current_step_index}: "{step_text}"
 
+        PREVIOUS TOOLS USED IN THIS PLAN:
+        {previous_tools_used}
+
+        IMPORTANT GUIDELINES:
+        1. Avoid repeating tools that have already been used unless absolutely necessary
+        2. Check the previous tools list before selecting new tools to use
+        3. If you need to use the same tool (like search), use different parameters/queries
+        4. Focus on completing the current step efficiently without redundant operations
+        5. If a tool was already used with similar parameters, consider alternative approaches
+
         Please only execute this current step using the appropriate tools. When you're done, provide a summary of what you accomplished.
         """
 
         # Use agent.run() to execute the step
         try:
             step_result = await executor.run(step_prompt)
+
+            # Track tools used by the agent (if available)
+            tools_used, tool_details = self._extract_tool_details(executor)
+
+            # Record tools used in this step
+            await self._record_tools_used(tools_used, tool_details)
 
             # Mark the step as completed after successful execution
             await self._mark_step_completed()
@@ -431,6 +478,140 @@ class PlanningFlow(BaseFlow):
         except Exception as e:
             logger.error(f"Error executing step {self.current_step_index}: {e}")
             return f"Error executing step {self.current_step_index}: {str(e)}"
+
+    async def _get_previous_tools_used(self) -> str:
+        """Get a list of tools that have been used in previous steps of this plan."""
+        if self.active_plan_id not in self.planning_tool.plans:
+            return "No previous tools information available"
+
+        plan_data = self.planning_tool.plans[self.active_plan_id]
+        step_notes = plan_data.get("step_notes", [])
+
+        tools_used = []
+        tool_analysis = {}
+
+        for i, note in enumerate(step_notes):
+            if note and "tools used" in note.lower():
+                tools_used.append(f"Step {i+1}: {note}")
+
+                # Analyze tool usage patterns
+                if "details:" in note.lower():
+                    details_part = note.split("details:")[1].strip()
+                    # Extract tool names and their usage frequency
+                    for tool_detail in details_part.split(","):
+                        tool_detail = tool_detail.strip()
+                        if "(" in tool_detail and ")" in tool_detail:
+                            tool_name = tool_detail.split("(")[0].strip()
+                            if tool_name not in tool_analysis:
+                                tool_analysis[tool_name] = []
+                            tool_analysis[tool_name].append(f"Step {i+1}")
+
+        # Create a summary of tool usage patterns
+        summary = []
+        if tool_analysis:
+            summary.append("TOOL USAGE ANALYSIS:")
+            for tool_name, steps in tool_analysis.items():
+                if len(steps) > 1:
+                    summary.append(
+                        f"⚠️ {tool_name} used {len(steps)} times in steps: {', '.join(steps)}"
+                    )
+                else:
+                    summary.append(f"✅ {tool_name} used once in step: {steps[0]}")
+            summary.append("")
+
+        if tools_used:
+            return "\n".join(summary + tools_used)
+        else:
+            return "No tools have been used in previous steps yet."
+
+    async def _record_tools_used(
+        self, tools_used: list, tool_details: list = None
+    ) -> None:
+        """Record which tools were used in the current step with their parameters."""
+        if self.current_step_index is None:
+            return
+
+        try:
+            if self.active_plan_id in self.planning_tool.plans:
+                plan_data = self.planning_tool.plans[self.active_plan_id]
+                step_notes = plan_data.get("step_notes", [])
+
+                # Ensure the step_notes list is long enough
+                while len(step_notes) <= self.current_step_index:
+                    step_notes.append("")
+
+                # Record tools used with their parameters
+                if tool_details:
+                    tools_info = f"Tools used: {', '.join(tools_used)} | Details: {', '.join(tool_details)}"
+                else:
+                    tools_info = (
+                        f"Tools used: {', '.join(tools_used)}"
+                        if tools_used
+                        else "No tools used"
+                    )
+
+                step_notes[self.current_step_index] = tools_info
+                plan_data["step_notes"] = step_notes
+
+                logger.info(
+                    f"Recorded tools used in step {self.current_step_index}: {tools_used} with details: {tool_details}"
+                )
+        except Exception as e:
+            logger.warning(f"Failed to record tools used: {e}")
+
+    def _extract_tool_details(self, executor) -> tuple[list, list]:
+        """Extract tool names and their parameters/details from the executor."""
+        tools_used = []
+        tool_details = []
+
+        if hasattr(executor, "tool_calls") and executor.tool_calls:
+            for call in executor.tool_calls:
+                tool_name = call.function.name
+                tools_used.append(tool_name)
+
+                # Extract parameters for better tracking
+                try:
+                    args = json.loads(call.function.arguments or "{}")
+                    if args:
+                        # Create a summary of key parameters
+                        param_summary = []
+                        for key, value in args.items():
+                            if isinstance(value, str) and len(value) > 50:
+                                param_summary.append(f"{key}: {value[:50]}...")
+                            else:
+                                param_summary.append(f"{key}: {value}")
+                        tool_details.append(f"{tool_name}({', '.join(param_summary)})")
+                    else:
+                        tool_details.append(f"{tool_name}()")
+                except:
+                    tool_details.append(f"{tool_name}(unknown_params)")
+
+        elif hasattr(executor, "recent_tool_results") and executor.recent_tool_results:
+            # Extract tool names from recent results
+            for result in executor.recent_tool_results[-3:]:  # Last 3 results
+                if "tool_name" in result:
+                    tool_name = result["tool_name"]
+                    tools_used.append(tool_name)
+
+                    # Extract parameters if available
+                    if "tool_args" in result:
+                        args = result["tool_args"]
+                        if isinstance(args, dict) and args:
+                            param_summary = []
+                            for key, value in args.items():
+                                if isinstance(value, str) and len(value) > 50:
+                                    param_summary.append(f"{key}: {value[:50]}...")
+                                else:
+                                    param_summary.append(f"{key}: {value}")
+                            tool_details.append(
+                                f"{tool_name}({', '.join(param_summary)})"
+                            )
+                        else:
+                            tool_details.append(f"{tool_name}()")
+                    else:
+                        tool_details.append(f"{tool_name}(no_params)")
+
+        return tools_used, tool_details
 
     async def _mark_step_completed(self) -> None:
         """Mark the current step as completed."""

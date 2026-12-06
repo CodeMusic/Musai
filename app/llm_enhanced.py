@@ -213,38 +213,57 @@ class EnhancedLLM:
     Automatically routes requests to appropriate models:
     - Text-only requests → [llm] (e.g., qwen3)
     - Image-containing requests → [llm.vision] (e.g., llava:13b)
+
+    Enhanced mode features:
+    - Uses different LLMs for tool calls vs vision tasks
+    - Improved base64 image detection and handling
+    - Automatic routing based on content analysis
     """
 
     _instances: Dict[str, "EnhancedLLM"] = {}
 
     def __new__(
-        cls, config_name: str = "default", llm_config: Optional[LLMSettings] = None
+        cls,
+        config_name: str = "default",
+        llm_config: Optional[LLMSettings] = None,
+        enhanced_mode: Optional[bool] = None,
     ):
-        if config_name not in cls._instances:
+        instance_key = f"{config_name}_{enhanced_mode}"
+        if instance_key not in cls._instances:
             logger.debug(
-                f"🔄 Creating new EnhancedLLM instance for config: {config_name}"
+                f"🔄 Creating new EnhancedLLM instance for config: {config_name}, enhanced_mode: {enhanced_mode}"
             )
             instance = super().__new__(cls)
-            instance.__init__(config_name, llm_config)
-            cls._instances[config_name] = instance
+            instance.__init__(config_name, llm_config, enhanced_mode)
+            cls._instances[instance_key] = instance
         else:
             logger.debug(
-                f"🔄 Reusing existing EnhancedLLM instance for config: {config_name}"
+                f"🔄 Reusing existing EnhancedLLM instance for config: {config_name}, enhanced_mode: {enhanced_mode}"
             )
-        return cls._instances[config_name]
+        return cls._instances[instance_key]
 
     def __init__(
-        self, config_name: str = "default", llm_config: Optional[LLMSettings] = None
+        self,
+        config_name: str = "default",
+        llm_config: Optional[LLMSettings] = None,
+        enhanced_mode: Optional[bool] = None,
     ):
         if not hasattr(self, "client"):  # Only initialize if not already initialized
-            logger.info(f"🚀 Initializing EnhancedLLM with config: {config_name}")
-
-            # Store the base config name for routing decisions
-            self.base_config_name = config_name
-
             # Initialize with base config
             llm_config = llm_config or config.llm
             llm_config = llm_config.get(config_name, llm_config["default"])
+
+            # Use enhanced_mode from config if not explicitly provided
+            if enhanced_mode is None:
+                enhanced_mode = getattr(llm_config, "enhanced_mode", False)
+
+            logger.info(
+                f"🚀 Initializing EnhancedLLM with config: {config_name}, enhanced_mode: {enhanced_mode}"
+            )
+
+            # Store the base config name for routing decisions
+            self.base_config_name = config_name
+            self.enhanced_mode = enhanced_mode
 
             self.model = llm_config.model
             self.max_tokens = llm_config.max_tokens
@@ -292,16 +311,22 @@ class EnhancedLLM:
         else:
             raise ValueError(f"Unsupported API type: {self.api_type}")
 
-    def _get_optimal_config(self, message: str) -> str:
+    def _get_optimal_config(self, message: str, is_tool_call: bool = False) -> str:
         """
-        Determine the optimal configuration based on message content.
+        Determine the optimal configuration based on message content and context.
 
         Args:
             message: The message content to analyze
+            is_tool_call: Whether this is a tool call request
 
         Returns:
             Configuration name ('llm' or 'llm.vision')
         """
+        if self.enhanced_mode and is_tool_call:
+            # In enhanced mode, use regular LLM for tool calls
+            logger.info(f"🧠 Enhanced mode: Using regular LLM for tool call")
+            return "llm"
+
         routing = vision_router.route_request(message)
         optimal_config = routing["config"]
 
@@ -324,7 +349,7 @@ class EnhancedLLM:
             return self
 
         # Create a new instance for the different config
-        return EnhancedLLM(config_name=config_name)
+        return EnhancedLLM(config_name=config_name, enhanced_mode=self.enhanced_mode)
 
     async def ask(self, message: str, **kwargs) -> str:
         """
@@ -351,9 +376,74 @@ class EnhancedLLM:
         Base ask method without routing logic.
         This is the original ask implementation.
         """
-        # Implementation would be copied from the original LLM class
-        # For now, this is a placeholder
-        pass
+        # Convert single message to list format for compatibility
+        messages = [{"role": "user", "content": message}]
+
+        # Get system messages if provided
+        system_msgs = kwargs.get("system_msgs")
+        stream = kwargs.get("stream", True)
+        temperature = kwargs.get("temperature")
+
+        # Use the ask_with_routing method from the original LLM
+        return await self._ask_with_routing_base(
+            messages, system_msgs, stream, temperature
+        )
+
+    async def _ask_with_routing_base(
+        self,
+        messages: List[Union[dict, Message]],
+        system_msgs: Optional[List[Union[dict, Message]]] = None,
+        stream: bool = True,
+        temperature: Optional[float] = None,
+    ) -> str:
+        """
+        Base ask_with_routing method without routing logic.
+        This is the original ask_with_routing implementation.
+        """
+        # Implementation copied from the original LLM class
+        try:
+            # Format messages for the API
+            formatted_messages = self.format_messages(messages, supports_images=False)
+
+            # Add system messages if provided
+            if system_msgs:
+                formatted_system_msgs = self.format_messages(
+                    system_msgs, supports_images=False
+                )
+                formatted_messages = formatted_system_msgs + formatted_messages
+
+            # Prepare request parameters
+            request_params = {
+                "model": self.model,
+                "messages": formatted_messages,
+                "stream": stream,
+                "max_tokens": self.max_tokens,
+            }
+
+            if temperature is not None:
+                request_params["temperature"] = temperature
+            else:
+                request_params["temperature"] = self.temperature
+
+            # Make the API call
+            if stream:
+                response = await self.client.chat.completions.create(**request_params)
+                return self._process_stream_response(response)
+            else:
+                response = await self.client.chat.completions.create(**request_params)
+                return response.choices[0].message.content or ""
+
+        except Exception as e:
+            logger.error(f"Error in _ask_with_routing_base: {e}")
+            raise
+
+    async def _process_stream_response(self, response) -> str:
+        """Process streaming response and return the full content."""
+        full_content = ""
+        async for chunk in response:
+            if chunk.choices[0].delta.content:
+                full_content += chunk.choices[0].delta.content
+        return full_content
 
     async def ask_with_images(self, message: str, images: List[str], **kwargs) -> str:
         """
@@ -380,9 +470,47 @@ class EnhancedLLM:
         Base ask_with_images method without routing logic.
         This is the original ask_with_images implementation.
         """
-        # Implementation would be copied from the original LLM class
-        # For now, this is a placeholder
-        pass
+        # Implementation copied from the original LLM class
+        try:
+            # Format the message with images
+            formatted_messages = self.format_messages(
+                [{"role": "user", "content": message}], supports_images=True
+            )
+
+            # Add images to the content
+            if images:
+                image_content = []
+                for image_path in images:
+                    # Convert image to base64 or handle as needed
+                    image_content.append(
+                        {"type": "image_url", "image_url": {"url": image_path}}
+                    )
+
+                # Add text content
+                image_content.append({"type": "text", "text": message})
+
+                formatted_messages[0]["content"] = image_content
+
+            # Prepare request parameters
+            request_params = {
+                "model": self.model,
+                "messages": formatted_messages,
+                "stream": kwargs.get("stream", True),
+                "max_tokens": self.max_tokens,
+                "temperature": kwargs.get("temperature", self.temperature),
+            }
+
+            # Make the API call
+            response = await self.client.chat.completions.create(**request_params)
+
+            if kwargs.get("stream", True):
+                return self._process_stream_response(response)
+            else:
+                return response.choices[0].message.content or ""
+
+        except Exception as e:
+            logger.error(f"Error in _ask_with_images_base: {e}")
+            raise
 
     async def ask_tool(self, message: str, tools: List[dict], **kwargs) -> str:
         """
@@ -396,8 +524,8 @@ class EnhancedLLM:
         Returns:
             Response from the appropriate model
         """
-        # Determine optimal configuration
-        optimal_config = self._get_optimal_config(message)
+        # Determine optimal configuration - mark as tool call in enhanced mode
+        optimal_config = self._get_optimal_config(message, is_tool_call=True)
 
         # Get the appropriate LLM instance
         llm_instance = self._get_llm_for_config(optimal_config)
@@ -410,20 +538,66 @@ class EnhancedLLM:
         Base ask_tool method without routing logic.
         This is the original ask_tool implementation.
         """
-        # Implementation would be copied from the original LLM class
-        # For now, this is a placeholder
-        pass
+        # Implementation copied from the original LLM class
+        try:
+            # Format the message
+            formatted_messages = self.format_messages(
+                [{"role": "user", "content": message}], supports_images=False
+            )
+
+            # Prepare request parameters
+            request_params = {
+                "model": self.model,
+                "messages": formatted_messages,
+                "tools": tools,
+                "tool_choice": kwargs.get("tool_choice", "auto"),
+                "stream": kwargs.get("stream", True),
+                "max_tokens": self.max_tokens,
+                "temperature": kwargs.get("temperature", self.temperature),
+            }
+
+            # Make the API call
+            response = await self.client.chat.completions.create(**request_params)
+
+            if kwargs.get("stream", True):
+                return self._process_stream_response(response)
+            else:
+                return response.choices[0].message.content or ""
+
+        except Exception as e:
+            logger.error(f"Error in _ask_tool_base: {e}")
+            raise
+
+    def format_messages(
+        self, messages: List[Union[dict, Message]], supports_images: bool = False
+    ) -> List[dict]:
+        """
+        Format messages for API consumption.
+        This is a simplified version of the original format_messages method.
+        """
+        formatted_messages = []
+
+        for message in messages:
+            if isinstance(message, dict):
+                formatted_messages.append(message)
+            elif isinstance(message, Message):
+                formatted_messages.append(message.model_dump())
+
+        return formatted_messages
 
 
 # Create a factory function for easy usage
-def create_enhanced_llm(config_name: str = "default") -> EnhancedLLM:
+def create_enhanced_llm(
+    config_name: str = "default", enhanced_mode: Optional[bool] = None
+) -> EnhancedLLM:
     """
     Factory function to create an enhanced LLM instance.
 
     Args:
         config_name: The base configuration name
+        enhanced_mode: Whether to enable enhanced mode with separate LLMs for tool calls vs vision (None to use config default)
 
     Returns:
         EnhancedLLM instance with vision routing capabilities
     """
-    return EnhancedLLM(config_name=config_name)
+    return EnhancedLLM(config_name=config_name, enhanced_mode=enhanced_mode)

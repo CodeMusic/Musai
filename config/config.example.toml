@@ -5,6 +5,7 @@ base_url = "https://api.anthropic.com/v1/" # API endpoint URL
 api_key = "YOUR_API_KEY"                   # Your API key
 max_tokens = 8192                          # Maximum number of tokens in the response
 temperature = 0.0                          # Controls randomness
+enhanced_mode = false                      # Enable enhanced mode with separate LLMs for tool calls vs vision
 
 # [llm] # Amazon Bedrock
 # api_type = "aws"                                       # Required
@@ -13,6 +14,7 @@ temperature = 0.0                          # Controls randomness
 # max_tokens = 8192
 # temperature = 1.0
 # api_key = "bear"                                       # Required but not used for Bedrock
+# enhanced_mode = false                                  # Enable enhanced mode
 
 # [llm] #AZURE OPENAI:
 # api_type= 'azure'
@@ -22,6 +24,7 @@ temperature = 0.0                          # Controls randomness
 # max_tokens = 8096
 # temperature = 0.0
 # api_version="AZURE API VERSION" #"2024-08-01-preview"
+# enhanced_mode = false                                  # Enable enhanced mode
 
 # [llm] #OLLAMA:
 # api_type = 'ollama'
@@ -30,6 +33,7 @@ temperature = 0.0                          # Controls randomness
 # api_key = "ollama"
 # max_tokens = 4096
 # temperature = 0.0
+# enhanced_mode = false                                  # Enable enhanced mode
 
 # Optional configuration for specific LLM models
 [llm.vision]
@@ -38,6 +42,7 @@ base_url = "https://api.anthropic.com/v1/" # API endpoint URL for vision model
 api_key = "YOUR_API_KEY"                   # Your API key for vision model
 max_tokens = 8192                          # Maximum number of tokens in the response
 temperature = 0.0                          # Controls randomness for vision model
+enhanced_mode = false                      # Enable enhanced mode for vision model
 
 # [llm.vision] #OLLAMA VISION:
 # api_type = 'ollama'
@@ -46,6 +51,7 @@ temperature = 0.0                          # Controls randomness for vision mode
 # api_key = "ollama"
 # max_tokens = 4096
 # temperature = 0.0
+# enhanced_mode = false                                  # Enable enhanced mode for vision model
 
 # Optional configuration for specific browser configuration
 # [browser]

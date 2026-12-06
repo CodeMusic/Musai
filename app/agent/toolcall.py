@@ -51,6 +51,10 @@ class ToolCallAgent(ReActAgent):
         default=5
     )  # Max failures before suggesting alternatives
 
+    # File operation tracking
+    file_operations: List[dict] = Field(default_factory=list)  # Track file operations
+    auto_save_files: bool = Field(default=True)  # Enable automatic file saving
+
     max_steps: int = 30
     max_observe: Optional[Union[int, bool]] = None
 
@@ -111,49 +115,162 @@ class ToolCallAgent(ReActAgent):
         return is_loop
 
     def _handle_detected_loop(self, tool_name: str, result: str) -> str:
-        """Handle when a tool loop is detected."""
-        logger.error(
-            f"🚨 CRITICAL: Loop detected for tool '{tool_name}' - BLOCKING RETRY to prevent infinite loop"
+        """Handle detected tool execution loops with psychological awareness."""
+        logger.warning(f"🔄 Detected potential loop in tool '{tool_name}'")
+
+        # Add loop detection to memory for context
+        self.update_memory(
+            "system",
+            f"Loop detected in tool '{tool_name}'. Consider alternative approaches.",
         )
 
-        # Specific handling for browser_use loops
-        if tool_name == "browser_use":
-            if "extract_content" in str(result):
-                return (
-                    f"🚨 BROWSER EXTRACTION LOOP BLOCKED: Page content extraction failed {self.loop_detection_threshold} times. "
-                    f"**STOP IMMEDIATELY** - Do not retry the same extraction. Instead:\n"
-                    f"1. 🔍 Use web_search to find the information on different sites\n"
-                    f"2. 🌐 Try completely different URLs (not just variations)\n"
-                    f"3. 📝 Try a broader extraction goal like 'get all visible text'\n"
-                    f"4. 🔄 Use a different approach entirely (different tool)\n\n"
-                    f"BLOCKED RESULT: {result}"
-                )
-            elif "go_to_url" in str(
-                result
-            ) or "Page loaded but contains error content" in str(result):
-                return (
-                    f"🚨 BROWSER NAVIGATION LOOP BLOCKED: URL navigation failed {self.loop_detection_threshold} times. "
-                    f"**STOP TRYING THIS URL** - The website is blocking access or doesn't have the content. Instead:\n"
-                    f"1. 🔍 **USE WEB_SEARCH IMMEDIATELY** - Search for the information on Google\n"
-                    f"2. 🌐 Try completely different websites (not BRP/SeaDoo official sites)\n"
-                    f"3. 📰 Look for news articles, reviews, or dealer sites with the information\n"
-                    f"4. 🛍️ Try marketplace sites like AutoTrader, Kijiji, or boat dealers\n"
-                    f"5. 💡 Search for '{url if 'url' in locals() else 'SeaDoo Spark'}' specifications on different sites\n\n"
-                    f"BLOCKED RESULT: {result}"
-                )
+        # Provide guidance for breaking the loop
+        guidance = f"""
+🔄 Loop Detection Alert:
+- Tool '{tool_name}' appears to be executing in a loop
+- Consider trying a different approach or tool
+- Review the current task and see if there's a simpler solution
+- If stuck, consider asking for human guidance
+
+Current result: {result[:200]}...
+"""
+        return guidance
+
+    def _track_file_operation(
+        self, operation_type: str, file_path: str, content: Optional[str] = None
+    ):
+        """
+        Track file operations for automatic saving and monitoring.
+
+        Args:
+            operation_type: Type of operation (create, modify, delete)
+            file_path: Path to the file
+            content: File content (for create/modify operations)
+        """
+        operation = {
+            "type": operation_type,
+            "path": file_path,
+            "content": content,
+            "step": self.current_step,
+            "timestamp": asyncio.get_event_loop().time(),
+        }
+
+        self.file_operations.append(operation)
+        logger.info(f"📁 Tracked file operation: {operation_type} -> {file_path}")
+
+        # Auto-save if enabled
+        if self.auto_save_files and content is not None:
+            self._auto_save_file(file_path, content)
+
+    def _auto_save_file(self, file_path: str, content: str):
+        """
+        Automatically save file content to ensure persistence.
+
+        Args:
+            file_path: Path to save the file
+            content: Content to save
+        """
+        try:
+            # Import here to avoid circular imports
+            from pathlib import Path
+
+            from app.tool.file_operators import LocalFileOperator, SandboxFileOperator
+
+            # Determine if we're in sandbox or local environment
+            if file_path.startswith("/workspace") or file_path.startswith("/"):
+                # Sandbox environment
+                operator = SandboxFileOperator()
             else:
-                return (
-                    f"🚨 BROWSER TOOL LOOP BLOCKED: Browser action failed {self.loop_detection_threshold} times. "
-                    f"**STOP RETRYING** - Switch to web_search or different approach immediately.\n\n"
-                    f"BLOCKED RESULT: {result}"
-                )
+                # Local environment
+                operator = LocalFileOperator()
 
-        # Generic loop handling
-        return (
-            f"⚠️ Tool loop detected: '{tool_name}' returned similar results {self.loop_detection_threshold} times. "
-            f"**CRITICAL**: Do not retry the same action. Try alternative approaches instead.\n\n"
-            f"Last result was: {result}"
-        )
+            # Ensure parent directory exists
+            parent_dir = Path(file_path).parent
+            if parent_dir != Path(file_path).root:
+                asyncio.create_task(operator.create_directory(parent_dir, parents=True))
+
+            # Save the file
+            asyncio.create_task(operator.write_file(file_path, content))
+            logger.info(f"💾 Auto-saved file: {file_path}")
+
+        except Exception as e:
+            logger.warning(f"⚠️ Failed to auto-save file {file_path}: {e}")
+
+    def _extract_file_operations_from_result(
+        self, tool_name: str, result: str
+    ) -> List[dict]:
+        """
+        Extract file operations from tool results for tracking.
+
+        Args:
+            tool_name: Name of the tool that was executed
+            result: Result from the tool execution
+
+        Returns:
+            List of detected file operations
+        """
+        file_operations = []
+
+        # Look for file creation/modification patterns in results
+        if tool_name in ["str_replace_editor", "file_operators"]:
+            # Common patterns for file operations
+            patterns = [
+                r"File created successfully at: (.+)",
+                r"File (.+) has been edited",
+                r"Created file: (.+)",
+                r"Modified file: (.+)",
+                r"Saved to: (.+)",
+            ]
+
+            for pattern in patterns:
+                matches = re.findall(pattern, result, re.IGNORECASE)
+                for match in matches:
+                    file_operations.append(
+                        {
+                            "type": (
+                                "create" if "created" in result.lower() else "modify"
+                            ),
+                            "path": match.strip(),
+                            "content": None,  # Content not available from result
+                            "step": self.current_step,
+                        }
+                    )
+
+        return file_operations
+
+    def _should_auto_save(self, tool_name: str, args: dict) -> bool:
+        """
+        Determine if a tool operation should trigger auto-save.
+
+        Args:
+            tool_name: Name of the tool
+            args: Tool arguments
+
+        Returns:
+            True if auto-save should be triggered
+        """
+        # File-related tools that should trigger auto-save
+        file_tools = [
+            "str_replace_editor",
+            "file_operators",
+            "create_file",
+            "write_file",
+            "edit_file",
+        ]
+
+        if tool_name in file_tools:
+            return True
+
+        # Check if args contain file paths
+        if args:
+            arg_str = str(args).lower()
+            if any(
+                ext in arg_str
+                for ext in [".py", ".js", ".html", ".css", ".txt", ".md", ".json"]
+            ):
+                return True
+
+        return False
 
     def _parse_tool_calls_from_content(self, content: str) -> List[ToolCall]:
         """
@@ -451,7 +568,7 @@ class ToolCallAgent(ReActAgent):
         return combined_result
 
     async def execute_tool(self, command: ToolCall) -> str:
-        """Execute a single tool call with robust error handling"""
+        """Execute a single tool call with robust error handling and file tracking"""
         if not command or not command.function or not command.function.name:
             return "Error: Invalid command format"
 
@@ -470,6 +587,9 @@ class ToolCallAgent(ReActAgent):
             if name not in self.tool_failure_counts:
                 self.tool_failure_counts[name] = 0
 
+            # Check if this tool operation should trigger auto-save
+            should_auto_save = self._should_auto_save(name, args)
+
             # Add timeout protection for tool execution
             try:
                 logger.info(f"⏱️ Executing tool '{name}'... (timeout: 300 seconds)")
@@ -482,6 +602,15 @@ class ToolCallAgent(ReActAgent):
                 error_msg = f"⏰ Tool '{name}' timed out after 300 seconds"
                 logger.error(error_msg)
                 return f"Error: {error_msg}"
+
+            # Track file operations if this was a file-related tool
+            if should_auto_save:
+                # Extract file operations from the result
+                file_ops = self._extract_file_operations_from_result(name, str(result))
+                for op in file_ops:
+                    self._track_file_operation(
+                        op["type"], op["path"], op.get("content")
+                    )
 
             # Format result for display (standard case)
             if name == "planning":
